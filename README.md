@@ -34,31 +34,51 @@ store, streaming simulator, API, UI) remains **external** to the adapter.
 
 ## 1. Architecture
 
-Three intelligence layers (dynamic added additive, LSTM untouched):
+The Tennessee Eastman Process (TEP) pipeline detects changes in 52 process variables, groups those changes into incidents, and builds evidence for an operator. Detection runs on sensor windows. Diagnosis and language generation run on the resulting event evidence.
 
-| Layer | Module(s) | Responsibility |
-|-------|-----------|----------------|
-| **A. Sensor / time-series pipeline** | `preprocessing/`, `anomaly_detection/lstm`, `anomaly_detection/dynamic`, `evidence/`, `streaming/`, `events/` | raw stream, normal-only scaler, LSTM AE + **CVA/DPCA lag-aware** (parallel), fusion, per-sensor + `lag_profile` evidence, event aggregation |
-| **B. InternVL3-2B TEP adapter** | `llm/` | understands `detector_evidence` + `change_type` (level vs dynamics) + `lag_profile`, root-cause reasoning |
-| **Dynamic details** | `anomaly_detection/dynamic/{lag_builder,cva,dpca,statistics,contributions}` | CVA primary, DPCA baseline, `T2/Q/Tr` + `SPE`, empirical `FAR 0.01` thresholds, `or` fusion |
-
-The adapter weights contain **only** learned InternVL LoRA parameters. No sensor
-logic is inside the adapter.
-
+```mermaid
+flowchart TB
+    INPUT["TEP replay or incoming sensor records"] --> PRE["Validate rows and scale against normal-operation statistics"]
+    PRE --> WINDOW["Build windows within the same simulation run"]
+    WINDOW --> AE["LSTM autoencoder: reconstruction error"]
+    WINDOW --> DYN["Dynamic detector: CVA or DPCA statistics"]
+    AE --> FUSE["Calibrate and fuse window alarms"]
+    DYN --> FUSE
+    FUSE --> EVENT["Confirm and aggregate an incident"]
+    EVENT --> EVID["Build structured event evidence"]
+    EVID --> WRITER["InternVL3-2B + report LoRA, or fallback renderer"]
+    EVID --> HYBRID["Optional LightGBM + calibration + menu rule"]
+    WRITER --> COMBINE["Assemble report and optional diagnosis field"]
+    HYBRID --> COMBINE
+    COMBINE --> STORE["SQLite event store"]
+    STORE --> API["API and operator UI"]
+    STORE --> FOLLOW["Evidence lookup for follow-up questions"]
+    FOLLOW --> API
 ```
-Pipeline data flow (with dynamic detector — runs in parallel, fused before aggregation)
-------------------
-sensor_stream
-  -> preprocessor (missing values, validation, scaler fitted on NORMAL only)
-  ->+- LSTM autoencoder (reconstruction MSE) -+
-    |                                          |-> fusion (OR / weighted, per-detector FAR) -> event_aggregator
-  ->+- DPCA / CVA (lag-aware, T2/Q/Tr) -------+   (never straddles simulationRun)
-  -> evidence_generator (top sensors + detector_evidence {triggered_by, change_type: level|dynamics|mixed, lag_profile})
-  -> InternVL3-2B + internvl3_2b_pristine_rca adapter -> automatic report (JSON)
-  -> event_store (SQLite) -> user_follow_up -> adapter -> answer
-```
-**What the dynamic stage does:** The LSTM AE sees *level* shifts (MSE). Faults 3 (D-feed temp step absorbed by controller), 9 (random variance, mean 0), and 15 (valve sticking, autocorrelation) change *temporal/second-order* structure, not level, so MSE is blind. CVA (primary) builds past `P=[y_{t-1}..y_{t-5}]` / future `F=[y_t..y_{t+4}]` Hankel per `simulationRun` (never straddling, `lag_builder.py`), fits `Spp/Sff/Sfp` streaming, `H=Sff^{-1/2}SfpSpp^{-1/2}`, SVD, keeps `r` via `energy 0.90` (`state_order 20`), then emits `T2=z^Tz`, `Q=e^Te`, `Tr` per sample. `Q` is most sensitive for 3/9/15 (literature). DPCA (`n_lags 3`, PCA `90% var`) is the cheap baseline — if CVA does not beat DPCA, the inverse-sqrt conditioning or past/future ordering is wrong. Thresholds are empirical percentiles on *held-out* fault-free `100` runs (not chi-square), with optional `EWMA 0.1`/`CUSUM` smoothing. `fusion` `or` (each at `per_detector_far 0.005` → combined `0.01`) or `weighted` (percentile-rank normalisation). Evidence now carries `detector_evidence` + `lag_profile` so the LLM can distinguish `level` vs `dynamics` change.
 
+| Stage | Implementation | What it produces |
+|---|---|---|
+| Ingest and window | [`preprocessing/`](preprocessing/), [`streaming/`](streaming/) | Validated samples, scaled windows, and source-run metadata. The scaler fits normal training data. Windows stay within a single `simulationRun`. |
+| Score and fuse | [`anomaly_detection/`](anomaly_detection/), [`anomaly_detection/dynamic/`](anomaly_detection/dynamic/) | LSTM reconstruction MSE and per-sensor errors, with CVA or DPCA scores when the dynamic detector is enabled. The configured fusion rule combines thresholded alarms or normalized detector scores. |
+| Build events | [`main.py`](main.py), [`events/`](events/), [`evidence/`](evidence/) | A confirmed incident with detector source, sensor deviations, baseline and observed values, onset order, change type, and lag or contribution evidence when available. |
+| Diagnose, when enabled | [`llm/hybrid/live_classifier.py`](llm/hybrid/live_classifier.py), [`llm/hybrid/menu_rule.py`](llm/hybrid/menu_rule.py) | A LightGBM classifier reads the event evidence through the feature renderer. Calibration and the fault-menu rule produce a label, a normal outcome, or an abstention. Missing evidence or broken artifacts can yield an unavailable result. |
+| Report and follow up | [`llm/inference.py`](llm/inference.py), [`main.py`](main.py), [`api/server.py`](api/server.py) | A structured report, the optional `report["diagnosis"]` record, and answers grounded in the stored event. Supported factual follow-ups can read values directly from the evidence. |
+
+### Detection and evidence
+
+The **LSTM autoencoder** learns to reconstruct normal windows. Elevated reconstruction error supplies the anomaly score and per-sensor contributions. The **dynamic detector** provides a parallel view of temporal changes. CVA compares lagged past and future structure and produces `T2`, `Q`, and `Tr` statistics. DPCA is the lag-augmented baseline and produces `T2` and `SPE`. Thresholds come from fault-free data, while [`configs/config.yaml`](configs/config.yaml) controls the fusion policy. Lag construction and windowing respect run boundaries.
+
+`TEPApp` confirms an event after the configured number of anomalous windows and closes it after the normal-window separation rule is met. The evidence builder summarizes the confirmed incident at event level. It combines detector outputs with baseline and observed sensor values, temporal ordering, and any available dynamic or lag evidence. The operator-facing report can therefore point to the measurements behind each claim.
+
+### Diagnosis, report writing, and follow-ups
+
+- **Standalone repository.** [`configs/config.yaml`](configs/config.yaml) sets `hybrid.enabled: false` by default. When enabled with the required classifier artifacts, the hybrid path runs on the event evidence and adds a separate `report["diagnosis"]` field. The report writer receives the event evidence, and the hybrid result is attached after report generation. The report can still be returned when the classifier abstains or is unavailable. If the language adapter is absent, the application uses its deterministic report fallback.
+- **PolyVL integration and report evaluation.** The integrated workspace exposes a diagnosis record and a separate reporter. The manuscript's fixed-diagnosis comparison supplies the same diagnosis to the language and deterministic writers to evaluate report fidelity independently of fault-label accuracy. The [hybrid integration notes](docs/reports/HYBRID_LIVE_INTEGRATION_PLAN_2026-11-16.md) document how the live evidence schema and classifier artifacts fit together.
+- **Stored follow-ups.** The application saves the evidence, report, and conversation history against the event ID. Supported factual questions use structured evidence directly. Open-ended questions can use the text-only InternVL3-2B report adapter with the stored incident context.
+
+### Artifacts and evaluation
+
+The scaler, normal baseline, LSTM weights, dynamic detector statistics and thresholds, and optional classifier artifacts are separate from the report adapter. The adapter `internvl3_2b_pristine_rca` contains a rank-16 LoRA for frozen InternVL3-2B and was trained on structured TEP evidence paired with teacher-generated reports and follow-ups. The [report-writer adapter](https://huggingface.co/Pushkarrrr15151/PolyVL-tep-report-lora) and [report distillation dataset](https://huggingface.co/datasets/Pushkarrrr15151/PolyVL-tep-report-distill) are on Hugging Face. The [Protocol A LoRA](https://huggingface.co/Pushkarrrr15151/PolyVL-tep-protocol-a-lora) is a comparison classifier, while the optional live hybrid uses LightGBM artifacts. Evaluate window detection, event diagnosis, and report fidelity at their respective stages.
 
 ## 2. TEP dataset assumptions
 
